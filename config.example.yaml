@@ -1,22 +1,23 @@
 icann:
+  # Only needed for `whyte zones` (CZDS zone file download).
   username: "your-email@example.com"
   password: "your-password"
 
+# Leave a url blank to skip that source.
+# `{args}` in a url is replaced by the per-file argument; without it the argument is appended.
 nrdlist:
   phase1:
-    # base64(yyyy-mm-dd.zip) e.g: 2026-03-26.zip
-    url: 
-    ext: ".zip"
+    # whoisds: one file per registration day; {args} = base64("YYYY-MM-DD.zip"), e.g. 2026-03-26.zip
+    url:
   phase2:
-    url: 
-    ext: ".txt"
+    # shreshta-labs: base url; nrd-1w.csv and nrd-1m.csv are appended
+    url:
   phase3:
-    url: 
-    ext: ".csv.gz"
-  phase4: 
-    # nrd7.txt, nrd14-8.txt, nrd21-15.txt, nrd28-22.txt, nrd35-29.txt
-    url: 
-    ext: ".txt"
+    # whoisfreaks: latest daily list (.csv or .csv.gz)
+    url:
+  phase4:
+    # hagezi: {args} = nrd7.txt, nrd14-8.txt, nrd21-15.txt, nrd28-22.txt, nrd35-29.txt
+    url:
 
 database:
   host: localhost
@@ -25,3 +26,7 @@ database:
   password: your-db-password
   dbname: nrd
   sslmode: disable
+
+api:
+  # When set, /api/* requires `Authorization: Bearer <token>`. /health stays open.
+  token: ""
