@@ -14,6 +14,12 @@ use crate::config::IcannConfig;
 
 const AUTH_URL: &str = "https://account-api.icann.org/api/authenticate";
 const LINKS_URL: &str = "https://czds-api.icann.org/czds/downloads/links";
+/// Attempts per zone; transient failures (network errors, 429, 5xx) are retried.
+const MAX_ATTEMPTS: u32 = 3;
+/// Delay before the first retry; doubles on each further retry.
+const RETRY_DELAY: Duration = Duration::from_secs(5);
+/// A download stalled this long without receiving data fails (and is retried).
+const READ_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ZoneSummary {
@@ -39,6 +45,7 @@ struct AuthResponse {
 pub struct Client {
     http: reqwest::Client,
     token: String,
+    retry_delay: Duration,
 }
 
 impl Client {
@@ -49,6 +56,7 @@ impl Client {
         let http = reqwest::Client::builder()
             .user_agent(concat!("whyte/", env!("CARGO_PKG_VERSION")))
             .connect_timeout(Duration::from_secs(30))
+            .read_timeout(READ_TIMEOUT)
             .build()?;
         let token = http
             .post(AUTH_URL)
@@ -62,7 +70,7 @@ impl Client {
             .context("decoding CZDS authentication response")?
             .access_token;
         info!("CZDS authentication successful");
-        Ok(Self { http, token })
+        Ok(Self { http, token, retry_delay: RETRY_DELAY })
     }
 
     /// Zones the account can download, sorted by TLD.
@@ -103,21 +111,22 @@ impl Client {
         let started = Instant::now();
         let total = zones.len();
         let mut summary = ZoneSummary { total, ..Default::default() };
-        let mut results = futures::stream::iter(zones.into_iter().enumerate())
-            .map(|(i, zone)| async move {
+        let mut results = futures::stream::iter(zones)
+            .map(|zone| async move {
                 let dest = out_dir.join(format!("{}.zone.gz", zone.tld));
-                let result = self.download_zone(&zone.url, &dest).await;
-                (i, zone, dest, result)
+                let result = self.download_zone(&zone, &dest).await;
+                (zone, dest, result)
             })
             .buffer_unordered(parallel.max(1));
 
-        while let Some((i, zone, dest, result)) = results.next().await {
+        let mut done = 0;
+        while let Some((zone, dest, result)) = results.next().await {
+            done += 1;
             match result {
                 Ok(bytes) => {
                     summary.succeeded += 1;
                     info!(
-                        "[{}/{total}] {} {:.2} MB -> {}",
-                        i + 1,
+                        "[{done}/{total}] {} {:.2} MB -> {}",
                         zone.tld,
                         bytes as f64 / 1024.0 / 1024.0,
                         dest.display()
@@ -125,7 +134,7 @@ impl Client {
                 }
                 Err(err) => {
                     summary.failed += 1;
-                    warn!("[{}/{total}] {} failed: {err:#}", i + 1, zone.tld);
+                    warn!("[{done}/{total}] {} failed: {err:#}", zone.tld);
                 }
             }
         }
@@ -140,8 +149,28 @@ impl Client {
         Ok(summary)
     }
 
+    /// Downloads one zone, retrying transient failures with exponential backoff.
+    async fn download_zone(&self, zone: &Zone, dest: &Path) -> Result<u64> {
+        let mut attempt = 1;
+        loop {
+            match self.try_download_zone(&zone.url, dest).await {
+                Err(err) if attempt < MAX_ATTEMPTS && is_transient(&err) => {
+                    let delay = self.retry_delay * 2u32.pow(attempt - 1);
+                    warn!(
+                        "{} attempt {attempt}/{MAX_ATTEMPTS} failed, retrying in {}s: {err:#}",
+                        zone.tld,
+                        delay.as_secs()
+                    );
+                    tokio::time::sleep(delay).await;
+                    attempt += 1;
+                }
+                result => return result,
+            }
+        }
+    }
+
     /// Streams one zone to `<dest>.part`, then renames it into place. Returns the byte count.
-    async fn download_zone(&self, url: &str, dest: &Path) -> Result<u64> {
+    async fn try_download_zone(&self, url: &str, dest: &Path) -> Result<u64> {
         let resp = self
             .http
             .get(url)
@@ -169,6 +198,17 @@ impl Client {
         }
         tokio::fs::rename(&part, dest).await?;
         Ok(written)
+    }
+}
+
+/// Network-level failures, timeouts, 429 and 5xx are worth retrying; other HTTP statuses
+/// (e.g. 403 for an expired approval) and local I/O errors are not.
+fn is_transient(err: &anyhow::Error) -> bool {
+    match err.downcast_ref::<reqwest::Error>() {
+        Some(e) => e
+            .status()
+            .is_none_or(|s| s.is_server_error() || s == reqwest::StatusCode::TOO_MANY_REQUESTS),
+        None => false,
     }
 }
 
@@ -203,6 +243,12 @@ fn zone_tld(url: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+
     use super::*;
 
     #[test]
@@ -227,5 +273,59 @@ mod tests {
 
         let err = select(zones, &["org".into(), "xyz".into()]).unwrap_err().to_string();
         assert!(err.contains("xyz") && !err.contains("org,"), "{err}");
+    }
+
+    /// Local HTTP server: `/flaky.zone` drops the first connection then serves the zone,
+    /// `/denied.zone` always answers 403.
+    async fn serve_test_zones() -> (String, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let flaky = Arc::new(AtomicUsize::new(0));
+        let denied = Arc::new(AtomicUsize::new(0));
+        let (f, d) = (flaky.clone(), denied.clone());
+        tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let resp: &[u8] = match req.split_whitespace().nth(1) {
+                    Some("/flaky.zone") if f.fetch_add(1, Ordering::SeqCst) == 0 => continue,
+                    Some("/flaky.zone") => {
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\nzone-data"
+                    }
+                    _ => {
+                        d.fetch_add(1, Ordering::SeqCst);
+                        b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    }
+                };
+                sock.write_all(resp).await.unwrap();
+            }
+        });
+        (base, flaky, denied)
+    }
+
+    #[tokio::test]
+    async fn retries_transient_failures_but_not_client_errors() {
+        let (base, flaky, denied) = serve_test_zones().await;
+        let client = Client {
+            http: reqwest::Client::new(),
+            token: "t".into(),
+            retry_delay: Duration::from_millis(10),
+        };
+        let dir = tempfile::tempdir().unwrap();
+
+        let zone = Zone { tld: "flaky".into(), url: format!("{base}/flaky.zone") };
+        let dest = dir.path().join("flaky.zone.gz");
+        assert_eq!(client.download_zone(&zone, &dest).await.unwrap(), 9);
+        assert_eq!(std::fs::read(&dest).unwrap(), b"zone-data");
+        assert_eq!(flaky.load(Ordering::SeqCst), 2);
+
+        let zone = Zone { tld: "denied".into(), url: format!("{base}/denied.zone") };
+        let dest = dir.path().join("denied.zone.gz");
+        let err = client.download_zone(&zone, &dest).await.unwrap_err();
+        assert!(err.to_string().contains("403"), "{err:#}");
+        assert_eq!(denied.load(Ordering::SeqCst), 1);
+        assert!(!dest.exists());
     }
 }
