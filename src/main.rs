@@ -48,18 +48,25 @@ enum Command {
     },
     /// Delete domains registered more than a year ago.
     Cleanup,
-    /// Download every ICANN CZDS zone file available to the account.
+    /// Download ICANN CZDS zone files available to the account.
     Zones {
         #[arg(long, default_value = "zones")]
         output: PathBuf,
         #[arg(long, default_value_t = 5)]
         parallel: usize,
+        /// Only these TLDs, comma-separated (e.g. `--tld org,xyz`); default: all approved.
+        #[arg(long, value_delimiter = ',')]
+        tld: Vec<String>,
+        /// Print the approved TLDs and exit without downloading.
+        #[arg(long)]
+        list: bool,
     },
 }
 
 #[tokio::main]
 async fn main() -> ExitCode {
     tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
         .init();
     match run(Cli::parse()).await {
@@ -75,8 +82,17 @@ async fn run(cli: Cli) -> Result<()> {
     let cfg = config::load(&cli.config)?;
     let today = Utc::now().date_naive();
 
-    if let Command::Zones { output, parallel } = &cli.command {
-        let summary = czds::download_all(&cfg.icann, output, *parallel).await?;
+    if let Command::Zones { output, parallel, tld, list } = &cli.command {
+        let client = czds::Client::login(&cfg.icann).await?;
+        let zones = client.zones().await?;
+        if *list {
+            for zone in &zones {
+                println!("{}", zone.tld);
+            }
+            return Ok(());
+        }
+        let zones = if tld.is_empty() { zones } else { czds::select(zones, tld)? };
+        let summary = client.download(zones, output, *parallel).await?;
         if summary.failed > 0 {
             bail!("{} of {} zone downloads failed", summary.failed, summary.total);
         }

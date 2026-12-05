@@ -11,7 +11,8 @@ whyte serve --port 8080              # API + fetch every 6h + daily cleanup
 whyte download                       # yesterday's phase1 + today's snapshot lists
 whyte download --date 2026-03-01 --days 7 [--force]
 whyte cleanup                        # drop domains registered more than 366 days ago
-whyte zones --output zones           # ICANN CZDS zone files -> zones/<tld>.zone.gz
+whyte zones --tld org,xyz            # ICANN CZDS zone files -> zones/<tld>.zone.gz (omit --tld: all)
+whyte zones --list                   # print approved TLDs
 ```
 
 All commands take `--config <path>` (default `config.yaml`). Schema migrations run on start,
